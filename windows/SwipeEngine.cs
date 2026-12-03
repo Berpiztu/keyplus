@@ -109,7 +109,7 @@ public sealed class SwipeEngine
                 {
                     if (keyplus_swipe_set_layout(engine, path.Language.SwipeLetters, path.KeyX, path.KeyY, path.KeyX.Length, language.Trie) == 0)
                     {
-                        Log.Write("FUTO Swipe did not take the letters' places");
+                        Log.Warning("FUTO Swipe did not take the letters' places");
                         return (IReadOnlyList<string>)[];
                     }
 

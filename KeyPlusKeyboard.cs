@@ -215,7 +215,14 @@ public sealed class KeyPlusKeyboard : InputMethodService
     {
         spelling.Prepare(language);
         contextLanguage = language.Code;
-        _ = context.Async();
+        if (ContextModelOf(language.Code) is not null)
+        {
+            _ = context.Async();
+        }
+        else if (context.Release())
+        {
+            Log.Write($"Spelling: the context model let go, none on in {language.Code}");
+        }
         if (LanguageChoices.GlideOn(this))
         {
             swipeTyping?.Prepare(language);
@@ -763,11 +770,25 @@ public sealed class KeyPlusKeyboard : InputMethodService
     }
 
     /// <summary>A sentence as what corrects the language writes it, away from the keyboard's thread: Android's own spell checker where it is the one chosen (its misspellings as its first suggestion), else its context model where it is on (one loaded for another language is not used), else the accent model; none where none of them is there.</summary>
-    private async Task<string?> CorrectedSentence(StandardLanguage language, string sentence) =>
-        LanguageChoices.Applied(this, language.Code).System ? await CorrectedBySystem(language, sentence)
-        : ContextModelOf(language.Code) is { } name
-            ? await context.Async() is { } corrector && corrector.Name == name ? await Task.Run(() => corrector.Correct(sentence)) : null
-            : await spelling.Accents.Async() is { } model ? await Task.Run(() => model.Restore(sentence)) : null;
+    private async Task<string?> CorrectedSentence(StandardLanguage language, string sentence)
+    {
+        var corrected = LanguageChoices.Applied(this, language.Code).System ? await CorrectedBySystem(language, sentence)
+            : ContextModelOf(language.Code) is { } name
+                ? await context.Async() is { } corrector && corrector.Name == name ? await Task.Run(() => corrector.Correct(sentence)) : null
+                : await spelling.Accents.Async() is { } model ? await Task.Run(() => model.Restore(sentence)) : null;
+        LogSentenceRead(language, sentence, corrected);
+        return corrected;
+    }
+
+    /// <summary>What read a sentence of the language, by name, and whether it changed it, never the text: Android's spell checker, the context model or the accent model, the only ones Android's keyboard runs on a sentence.</summary>
+    private void LogSentenceRead(StandardLanguage language, string sentence, string? corrected)
+    {
+        var applied = LanguageChoices.Applied(this, language.Code);
+        var by = applied.System ? "Android's spell checker"
+            : ContextModelOf(language.Code) is { } name ? $"the context model {name}"
+            : applied.Accents ? "the accent model" : "nothing";
+        Log.Detail($"Spelling: a sentence of {sentence.Length} characters in {language.Code} read by {by}: {(corrected is null ? "no answer" : corrected == sentence ? "unchanged" : "changed")}");
+    }
 
     /// <summary>A message of the dictation's, said in the keyboard's toolbar, where the words offered show (the owner, 2026-11-14); floating on the screen only where the toolbar is not there.</summary>
     private void Notice(int text, bool lasting = false) => Notice(GetString(text), lasting);
@@ -1481,10 +1502,12 @@ public sealed class KeyPlusKeyboard : InputMethodService
             panel.CorrectSentenceNow = (language, sentence) =>
             {
                 using var step = Stall.Doing($"Enter: the sentence written again by its model, {sentence.Length} characters");
-                return LanguageChoices.Applied(this, language.Code).System ? null
+                var corrected = LanguageChoices.Applied(this, language.Code).System ? null
                     : ContextModelOf(language.Code) is { } name
                         ? context.InUse() is { } corrector && corrector.Name == name ? corrector.Correct(sentence) : null
                         : spelling.Accents.InUse()?.Restore(sentence);
+                LogSentenceRead(language, sentence, corrected);
+                return corrected;
             };
             panel.TextAfterCaret = () => CurrentInputConnection?.GetTextAfterCursor(1, 0)?.ToString();
             panel.SelectionCase = TurnSelectionCase;
@@ -1576,6 +1599,16 @@ public sealed class KeyPlusKeyboard : InputMethodService
                 if (CurrentInputConnection is not { } field)
                 {
                     return;
+                }
+
+                // Who wrote the text again, by the keyboard's method that asked, and what marks it put, never the text.
+                if (Log.Detailed)
+                {
+                    var asker = new System.Diagnostics.StackTrace(1).GetFrames()
+                        .Select(frame => frame.GetMethod())
+                        .FirstOrDefault(method => method?.DeclaringType == typeof(KeyPanel) && method.Name != "Replace")?.Name ?? "unknown";
+                    var marks = string.Concat(text.Where(character => character is '¿' or '¡' or '?' or '!' or '.' or ','));
+                    Log.Detail($"Field: {length} characters before the caret written again as {text.Length} by KeyPanel.{asker}{(marks.Length > 0 ? $", its marks {marks}" : "")}");
                 }
 
                 field.BeginBatchEdit();

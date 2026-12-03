@@ -72,7 +72,8 @@ public sealed class SwipeTyping
     /// A language's swiping made ready at once, away from the keyboard's
     /// thread, the owner's: the engine and the language's trie, as the
     /// keyboard opens in a language swiped in, so its first swipe waits for
-    /// nothing.
+    /// nothing; the other languages' tries let go, made again if swiped in
+    /// again, for each holds its whole word list.
     /// </summary>
     public void Prepare(StandardLanguage language) => Task.Run(async () =>
     {
@@ -80,10 +81,31 @@ public sealed class SwipeTyping
         {
             lock (engineLock)
             {
+                LetOthersGo(language);
                 _ = Prepared(language);
             }
         }
     });
+
+    /// <summary>Every language's trie but <paramref name="kept"/>'s let go; the layout made again at the next swipe where one went.</summary>
+    private void LetOthersGo(StandardLanguage kept)
+    {
+        var others = languages.Keys.Where(held => held.Code != kept.Code).ToList();
+        if (others.Count == 0)
+        {
+            return;
+        }
+
+        var free = JNIEnv.GetStaticMethodID(Decoder, "freeDictionary", "(J)V");
+        foreach (var other in others)
+        {
+            JNIEnv.CallStaticVoidMethod(Decoder, free, new JValue(languages[other].Trie));
+            languages.Remove(other);
+            Log.Write($"FUTO Swipe's {other.Code} words let go, {kept.Code} typed in");
+        }
+
+        layout = null;
+    }
 
     /// <summary>The engine as loaded; not loaded for want of its files, and they are here now, loaded again.</summary>
     private Task<bool> Loaded()
@@ -118,7 +140,7 @@ public sealed class SwipeTyping
                 {
                     if (!SetLayout(path.Language.SwipeLetters, path.KeyX, path.KeyY, language.Trie))
                     {
-                        Log.Write("FUTO Swipe did not take the letters' places");
+                        Log.Warning("FUTO Swipe did not take the letters' places");
                         return (IReadOnlyList<string>)[];
                     }
 

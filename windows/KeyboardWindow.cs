@@ -1179,7 +1179,14 @@ public sealed class KeyboardWindow : Window
         // What words were found to mean may change with what is now turned on.
         spellingEngine.Forget();
         spellingEngine.Prepare(keys.KeyLanguage);
-        _ = context.Async();
+        if (kept.Applied(keys.KeyLanguage.Code).Context is not null)
+        {
+            _ = context.Async();
+        }
+        else if (context.Release())
+        {
+            Log.Write($"Spelling: the context model let go, none on in {keys.KeyLanguage.Code}");
+        }
     }
 
     /// <summary>The context model of the language typed in (its Spelling's), loaded as its Spelling is taken and again once the language or its model changes; only one in memory.</summary>

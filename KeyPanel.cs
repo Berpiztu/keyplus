@@ -5139,11 +5139,17 @@ public sealed class KeyPanel
 
         if (word.Length > 0)
         {
+            using var sure = Stall.Doing($"the word meant for sure, a word of {word.Length} letters");
             words = TakenOffered(standard!.Language, word, words);
         }
 
-        var learning = word.Length >= 2 && Suggests && Learnable?.Invoke(standard!.Language, word) == true;
-        var alone = word.Length >= 2 && Suggests && OnlyInHunspell?.Invoke(standard!.Language, word) == true;
+        bool learning, alone;
+        using (Stall.Doing($"whether a word of {word.Length} letters can be learnt, or only Hunspell knows it"))
+        {
+            learning = word.Length >= 2 && Suggests && Learnable?.Invoke(standard!.Language, word) == true;
+            alone = word.Length >= 2 && Suggests && OnlyInHunspell?.Invoke(standard!.Language, word) == true;
+        }
+
         if (words.Count == 0 && typingWords.Count == 0 && !learning && !learnable && !alone && !inHunspellAlone)
         {
             return;
@@ -5153,6 +5159,7 @@ public sealed class KeyPanel
         typingWord = word;
         learnable = learning;
         inHunspellAlone = alone;
+        using var drawing = Stall.Doing("the toolbar drawn with the words offered");
         ShowBars();
     }
 

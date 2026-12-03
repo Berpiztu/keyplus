@@ -6,7 +6,9 @@ namespace Berpiztu.KeyPlus;
 
 /// <summary>
 /// Keys and text sent to the window in the foreground, as Windows' own
-/// (SendInput): text as Unicode characters, whatever the keyboard layout;
+/// (SendInput): text as the keys that type it in the foreground window's
+/// layout, as a physical keyboard's, for virtual machines, remote desktops and
+/// emulators read keys alone, and what no key types as Unicode characters;
 /// a key by its virtual key code, with Ctrl, Alt, ⊞ and Shift held around it;
 /// a character in a shortcut by the key of the keyboard language's layout.
 /// </summary>
@@ -30,24 +32,100 @@ public static class KeySender
     private const ushort ControlKey = 0x11;
     private const ushort MenuKey = 0x12;
     private const ushort LeftWindowsKey = 0x5B;
+    private const ushort RightWindowsKey = 0x5C;
     private const ushort ShiftKey = 0x10;
+    private const ushort CapsLockKey = 0x14;
+
+    /// <summary>MapVirtualKeyEx's MAPVK_VK_TO_VSC.</summary>
+    private const uint VirtualToScan = 0;
+
+    /// <summary>ToUnicodeEx's flag that leaves the keyboard's state, a dead key waiting, as it is (Windows 10 1607 on).</summary>
+    private const uint KeepState = 4;
 
     /// <summary>VkKeyScanEx's high byte: Shift, and Ctrl and Alt together (Alt Gr).</summary>
     private const short ShiftBit = 0x100;
     private const short AltGrBits = 0x600;
 
-    /// <summary>Text typed, each of its characters.</summary>
+    /// <summary>
+    /// Text typed, each of its characters as the key that types it in the
+    /// foreground window's layout, Shift around it where the layout needs it;
+    /// as a Unicode character where none does, or while a key of the computer's
+    /// own that would change it is held.
+    /// </summary>
     public static void Type(string text)
     {
         List<Input> inputs = [];
+        var layout = ForegroundLayout();
+        var keyed = !ModifierDown() && !ComposesKeys(layout);
+        var capsLock = (GetKeyState(CapsLockKey) & 1) != 0;
         foreach (var character in text)
         {
-            inputs.Add(Keyboard(0, character, Unicode));
-            inputs.Add(Keyboard(0, character, Unicode | KeyUp));
+            if (keyed && KeyOf(character, layout, capsLock) is { } key)
+            {
+                if (key.Shift)
+                {
+                    inputs.Add(Keyboard(ShiftKey, ScanOf(ShiftKey, layout), 0));
+                }
+
+                inputs.Add(Keyboard(key.Virtual, key.Scan, 0));
+                inputs.Add(Keyboard(key.Virtual, key.Scan, KeyUp));
+                if (key.Shift)
+                {
+                    inputs.Add(Keyboard(ShiftKey, ScanOf(ShiftKey, layout), KeyUp));
+                }
+            }
+            else
+            {
+                inputs.Add(Keyboard(0, character, Unicode));
+                inputs.Add(Keyboard(0, character, Unicode | KeyUp));
+            }
         }
 
         Send(inputs);
     }
+
+    /// <summary>
+    /// The key, and whether with Shift, that types exactly the character in the
+    /// layout; none for a control character, one only Alt Gr types, or a dead
+    /// key, which would join the next letter (´ on a Spanish keyboard).
+    /// </summary>
+    internal static (ushort Virtual, ushort Scan, bool Shift)? KeyOf(char character, IntPtr layout, bool capsLock)
+    {
+        var found = char.IsControl(character) ? (short)-1 : VkKeyScanEx(character, layout);
+        if (found == -1 || (found & ~(ShiftBit | 0xFF)) != 0)
+        {
+            return null;
+        }
+
+        var key = (ushort)(found & 0xFF);
+        var scan = ScanOf(key, layout);
+        var shift = (found & ShiftBit) != 0;
+        return Types(shift) ? (key, scan, shift) : Types(!shift) ? (key, scan, !shift) : null;
+
+        bool Types(bool shifted)
+        {
+            var state = new byte[256];
+            state[ShiftKey] = (byte)(shifted ? 0x80 : 0);
+            state[CapsLockKey] = (byte)(capsLock ? 1 : 0);
+            var typed = new char[8];
+            return ToUnicodeEx(key, scan, state, typed, typed.Length, KeepState, layout) == 1 && typed[0] == character;
+        }
+    }
+
+    private static ushort ScanOf(ushort key, IntPtr layout) => (ushort)(MapVirtualKeyEx(key, VirtualToScan, layout) & 0xFF);
+
+    private static IntPtr ForegroundLayout() => GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), IntPtr.Zero));
+
+    /// <summary>
+    /// Whether the layout's language is written through an input method, which
+    /// would take the keys for its own: Chinese, Japanese or Korean (ImmIsIME
+    /// says yes to every layout, English's and Spanish's too).
+    /// </summary>
+    private static bool ComposesKeys(IntPtr layout) => (layout.ToInt64() & 0x3FF) is 0x04 or 0x11 or 0x12;
+
+    /// <summary>Whether Shift, Ctrl, Alt or ⊞ is held on any keyboard, which a key would be taken with.</summary>
+    private static bool ModifierDown() =>
+        new int[] { ShiftKey, ControlKey, MenuKey, LeftWindowsKey, RightWindowsKey }.Any(key => (GetAsyncKeyState(key) & 0x8000) != 0);
 
     /// <summary>A key pressed and let go, the modifiers held around it.</summary>
     public static void Press(Keycode code, Held held)
@@ -89,7 +167,7 @@ public static class KeySender
         GetKeyboardLayoutList(layouts.Length, layouts);
         return layouts.FirstOrDefault(layout => (layout.ToInt64() & 0xFFFF) == language) is var found && found != IntPtr.Zero
             ? found
-            : GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), IntPtr.Zero));
+            : ForegroundLayout();
     }
 
     private static void Press(ushort key, Held held, uint extended)
@@ -186,6 +264,18 @@ public static class KeySender
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern short VkKeyScanEx(char character, IntPtr layout);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int ToUnicodeEx(uint key, uint scan, byte[] state, [Out] char[] typed, int size, uint flags, IntPtr layout);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint MapVirtualKeyEx(uint code, uint kind, IntPtr layout);
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int key);
+
+    [DllImport("user32.dll")]
+    private static extern short GetKeyState(int key);
 
     [DllImport("user32.dll")]
     private static extern int GetKeyboardLayoutList(int count, IntPtr[]? layouts);

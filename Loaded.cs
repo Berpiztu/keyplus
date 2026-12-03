@@ -38,6 +38,36 @@ public sealed class Loaded<T>(Func<object?> version, Func<T?> load, Action<T>? l
         return reading;
     }
 
+    /// <summary>
+    /// What was read let go, its choice turned off: its memory given back (a
+    /// model closed once a reading under way has ended, for it waits for that),
+    /// read again only when asked for again. Whether anything was held.
+    /// </summary>
+    public bool Release()
+    {
+        var held = reading;
+        reading = null;
+        readVersion = null;
+        inUse = null;
+        if (held is null)
+        {
+            return false;
+        }
+
+        if (letGo is not null)
+        {
+            _ = held.ContinueWith(done =>
+            {
+                if (done.IsCompletedSuccessfully && done.Result is { } old)
+                {
+                    letGo(old);
+                }
+            }, TaskScheduler.Default);
+        }
+
+        return true;
+    }
+
     /// <summary>The one read last; none until the first is read.</summary>
     public T? InUse()
     {

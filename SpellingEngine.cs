@@ -23,6 +23,9 @@ public sealed class SpellingEngine
     private readonly Action<string> log;
     private readonly Dictionary<StandardLanguage, Loaded<WordSuggestions>> wordLists = [];
     private readonly Dictionary<string, Loaded<SpellingDictionary>> dictionaries = [];
+
+    /// <summary>Guards the word lists and dictionaries held, asked for on the keyboard's thread and away from it, and let go as the language changes.</summary>
+    private readonly Lock holding = new();
     private readonly Loaded<CommonErrors> commonErrors;
 
     /// <summary>What each word typed may have meant, found as it was typed, for its end; begun again past <see cref="FixesKept"/> words and as Spelling's choices change.</summary>
@@ -57,18 +60,26 @@ public sealed class SpellingEngine
             return null;
         }
 
-        if (!punctuation.TryGetValue(language, out var model))
+        lock (holding)
         {
-            punctuation[language] = model = new(() => files.Downloaded ? files.Stamp : null, () => PunctuationModel.Load(files), old => old.Dispose());
-        }
+            if (!punctuation.TryGetValue(language, out var model))
+            {
+                punctuation[language] = model = new(() => files.Downloaded ? files.Stamp : null, () => PunctuationModel.Load(files), old => old.Dispose());
+            }
 
-        return model;
+            return model;
+        }
     }
 
     /// <summary>What words were found to mean forgotten: Spelling's choices changed.</summary>
     public void Forget() => fixes.Clear();
 
-    /// <summary>What a language's Spelling turned on loaded at once, away from the keyboard's thread.</summary>
+    /// <summary>
+    /// What the language typed in has turned on loaded at once, away from the keyboard's thread, and only that (the
+    /// owner, 2026-11-23): a choice turned off, and every other language's word list, dictionary and punctuation model,
+    /// let go, its memory given back, read again only if turned on or typed in again, for each holds tens or hundreds
+    /// of megabytes and a phone out of memory goes slow in every key.
+    /// </summary>
     public void Prepare(StandardLanguage language)
     {
         var spelling = applied(language.Code);
@@ -76,10 +87,41 @@ public sealed class SpellingEngine
         {
             _ = Accents.Async();
         }
+        else if (Accents.Release())
+        {
+            Log.Write($"Spelling: the accent model let go, not on in {language.Code}");
+        }
 
         if (spelling.Punctuation)
         {
             _ = PunctuationOf(language.Code)?.Async();
+        }
+
+        if (!spelling.Words && commonErrors.Release())
+        {
+            Log.Write($"Spelling: the common misspellings let go, Correct words not on in {language.Code}");
+        }
+
+        lock (holding)
+        {
+            foreach (var other in wordLists.Keys.Where(held => held.Code != language.Code).ToList())
+            {
+                wordLists.Remove(other);
+                Log.Write($"Spelling: the {other.Code} word list let go, {language.Code} typed in");
+            }
+
+            foreach (var held in dictionaries.Keys.Where(held => held != language.Code || !spelling.Words).ToList())
+            {
+                dictionaries.Remove(held);
+                Log.Write($"Spelling: the {held} dictionary let go, {(held == language.Code ? "Correct words not on" : $"{language.Code} typed in")}");
+            }
+
+            foreach (var held in punctuation.Keys.Where(held => held != language.Code || !spelling.Punctuation).ToList())
+            {
+                punctuation[held].Release();
+                punctuation.Remove(held);
+                Log.Write($"Spelling: the {held} punctuation model let go, {(held == language.Code ? "not on" : $"{language.Code} typed in")}");
+            }
         }
 
         if (spelling.Words)
@@ -95,30 +137,36 @@ public sealed class SpellingEngine
     /// <summary>A language's word list, read away from the keyboard's thread the first time it is asked for and again once it is downloaded again; none while it is not on this device.</summary>
     public Loaded<WordSuggestions> WordListOf(StandardLanguage language)
     {
-        if (!wordLists.TryGetValue(language, out var list))
+        lock (holding)
         {
-            wordLists[language] = list = new(() => SwipeData.HasWordList(language) ? SwipeData.WordListStamp(language) : null, () =>
+            if (!wordLists.TryGetValue(language, out var list))
             {
-                if (!SwipeData.HasWordList(language))
+                wordLists[language] = list = new(() => SwipeData.HasWordList(language) ? SwipeData.WordListStamp(language) : null, () =>
                 {
-                    return null;
-                }
+                    if (!SwipeData.HasWordList(language))
+                    {
+                        return null;
+                    }
 
-                try
-                {
-                    using var wordList = File.OpenRead(SwipeData.WordListPath(language));
-                    return WordSuggestions.Read(wordList, language);
-                }
-                catch (Exception failure) when (failure is IOException or InvalidDataException)
-                {
-                    log($"The {language.Code} word list could not be read: {failure.Message}");
-                    return null;
-                }
-            });
+                    try
+                    {
+                        using var wordList = File.OpenRead(SwipeData.WordListPath(language));
+                        return WordSuggestions.Read(wordList, language);
+                    }
+                    catch (Exception failure) when (failure is IOException or InvalidDataException)
+                    {
+                        log($"The {language.Code} word list could not be read: {failure.Message}");
+                        return null;
+                    }
+                });
+            }
+
+            return list;
         }
-
-        return list;
     }
+
+    /// <summary>A language's spelling dictionary only where its Correct words is on: a check never reads it in by itself (the owner, 2026-11-23: only what is turned on is loaded).</summary>
+    private Loaded<SpellingDictionary>? DictionaryOn(StandardLanguage language) => applied(language.Code).Words ? DictionaryFor(language) : null;
 
     /// <summary>A language's spelling dictionary, read the first time it is asked for; none for a language Spelling has none for.</summary>
     public Loaded<SpellingDictionary>? DictionaryFor(StandardLanguage language)
@@ -129,12 +177,15 @@ public sealed class SpellingEngine
             return null;
         }
 
-        if (!dictionaries.TryGetValue(code, out var loaded))
+        lock (holding)
         {
-            dictionaries[code] = loaded = new(() => SpellingDictionary.DownloadedFor(code) ? SpellingDictionary.StampFor(code) : null, () => SpellingDictionary.Load(code));
-        }
+            if (!dictionaries.TryGetValue(code, out var loaded))
+            {
+                dictionaries[code] = loaded = new(() => SpellingDictionary.DownloadedFor(code) ? SpellingDictionary.StampFor(code) : null, () => SpellingDictionary.Load(code));
+            }
 
-        return loaded;
+            return loaded;
+        }
     }
 
     /// <summary>
@@ -148,15 +199,25 @@ public sealed class SpellingEngine
     /// </summary>
     public IReadOnlyList<string> Suggest(StandardLanguage language, string typed)
     {
-        IReadOnlyList<string> listed = WordListOf(language).InUse() is { } ready ? ready.For(typed) : [];
+        IReadOnlyList<string> listed;
+        using (Stall.Doing($"the word list's words starting as a word of {typed.Length} letters"))
+        {
+            listed = WordListOf(language).InUse() is { } ready ? ready.For(typed) : [];
+        }
+
         if (!fixes.TryGetValue(typed, out var found))
         {
             FindFixes(language, typed);
             fixes.TryGetValue(typed, out found);
         }
 
-        IReadOnlyList<string> itself = Listed(language, typed) ? [Kept(language, typed) ?? typed] : [];
-        var own = personal.Starting(language, typed);
+        IReadOnlyList<string> itself, own;
+        using (Stall.Doing($"whether a word of {typed.Length} letters is a word, and the user's starting so"))
+        {
+            itself = Listed(language, typed) ? [Kept(language, typed) ?? typed] : [];
+            own = personal.Starting(language, typed);
+        }
+
         return [.. itself.Concat(own.Where(word => word.Length <= typed.Length + 1)).Concat(found?.Words ?? []).Concat(listed.Take(1)).Concat(own).Concat(listed).Distinct().Take(WordSuggestions.Offered)];
     }
 
@@ -164,7 +225,7 @@ public sealed class SpellingEngine
     public bool IsWord(StandardLanguage language, string word) =>
         WordListOf(language).InUse()?.HasSpelled(word) == true
         || personal.Words(language.Code).Contains(word, StringComparer.OrdinalIgnoreCase)
-        || DictionaryFor(language)?.InUse()?.Knows(word) == true;
+        || DictionaryOn(language)?.InUse()?.Knows(word) == true;
 
     /// <summary>Whether a word is in the centre as typed: the word list's as it is written, the user's; with no list, Hunspell's. One only Hunspell knows ("qu", "man") goes at the left, the words it may have meant in the centre (the owner, 2026-11-01).</summary>
     private bool Listed(StandardLanguage language, string word) =>
@@ -174,7 +235,7 @@ public sealed class SpellingEngine
 
     /// <summary>Whether only Hunspell knows the word, no list nor dictionary of the user's: shown as typed at the left, not to be learnt.</summary>
     public bool OnlyInHunspell(StandardLanguage language, string word) =>
-        word.Length >= 2 && WordListOf(language).InUse() is not null && !Listed(language, word) && DictionaryFor(language)?.InUse()?.Knows(word) == true;
+        word.Length >= 2 && WordListOf(language).InUse() is not null && !Listed(language, word) && DictionaryOn(language)?.InUse()?.Knows(word) == true;
 
     /// <summary>
     /// The word it is sure the one typed meant, in bold in the toolbar's centre and written by a space (the owner, 2026-11-01,
@@ -203,7 +264,7 @@ public sealed class SpellingEngine
             return only;
         }
 
-        if (!list.NothingStarts(typed) || IsWord(language, typed) || DictionaryFor(language)?.InUse() is not { } spelling)
+        if (!list.NothingStarts(typed) || IsWord(language, typed) || DictionaryOn(language)?.InUse() is not { } spelling)
         {
             return null;
         }
@@ -235,7 +296,7 @@ public sealed class SpellingEngine
 
     /// <summary>Whether no word list, no dictionary of the user's and no Hunspell of the language has the word; while the list is read, known, so nothing is offered to learn by mistake.</summary>
     public bool Unknown(StandardLanguage language, string word) =>
-        !Knows(language, word) && !personal.Words(language.Code).Contains(word, StringComparer.OrdinalIgnoreCase) && DictionaryFor(language)?.InUse()?.Knows(word) != true;
+        !Knows(language, word) && !personal.Words(language.Code).Contains(word, StringComparer.OrdinalIgnoreCase) && DictionaryOn(language)?.InUse()?.Knows(word) != true;
 
     /// <summary>
     /// The words a word typed may have meant, at most as many as the toolbar
@@ -345,7 +406,7 @@ public sealed class SpellingEngine
 
         var capital = char.ToUpper(word[0], CultureInfo.InvariantCulture) + word[1..];
         return language.Capitals.Contains(word)
-            || (DictionaryFor(language)?.InUse() is { } spelling && !spelling.Knows(word) && spelling.Knows(capital))
+            || (DictionaryOn(language)?.InUse() is { } spelling && !spelling.Knows(word) && spelling.Knows(capital))
             ? capital
             : null;
     }
