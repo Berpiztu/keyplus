@@ -46,6 +46,9 @@ public static class KeySender
     /// <summary>MapVirtualKeyEx's MAPVK_VK_TO_VSC.</summary>
     private const uint VirtualToScan = 0;
 
+    /// <summary>MapVirtualKeyEx's MAPVK_VK_TO_VSC_EX: an extended key's scan code with 0xE0 or 0xE1 before it.</summary>
+    private const uint VirtualToScanExtended = 4;
+
     /// <summary>ToUnicodeEx's flag that leaves the keyboard's state, a dead key waiting, as it is (Windows 10 1607 on).</summary>
     private const uint KeepState = 4;
 
@@ -245,9 +248,66 @@ public static class KeySender
     /// <summary>A key pressed and let go, the modifiers held around it.</summary>
     public static void Press(Keycode code, Held held)
     {
+        // macOS's Home and End scroll and leave the caret. In WSM's app windows, where Ctrl is
+        // Command, the line's start and end are Command+← and →, the text's Command+↑ and ↓ (Ctrl+Home
+        // and Ctrl+End in Windows). In the Mac's whole desktop Command is ⊞, and Windows takes ⊞ and an
+        // arrow for itself (Snap): there the line's are Control+A and Control+E, macOS's own.
+        if (code is Keycode.MoveHome or Keycode.MoveEnd)
+        {
+            var home = code == Keycode.MoveHome;
+            switch (FrontMac())
+            {
+                case Mac.Apps when held.HasFlag(Held.Ctrl):
+                    code = home ? Keycode.DpadUp : Keycode.DpadDown;
+                    break;
+                case Mac.Apps:
+                    code = home ? Keycode.DpadLeft : Keycode.DpadRight;
+                    held |= Held.Ctrl;
+                    break;
+                case Mac.Desktop when !held.HasFlag(Held.Ctrl):
+                    code = Keycode.A + (home ? 0 : 'e' - 'a');
+                    held |= Held.Ctrl;
+                    break;
+            }
+        }
+
         if (VirtualKey(code) is { } key)
         {
             Press(key, held, IsExtended(code) ? ExtendedKey : 0);
+        }
+    }
+
+    /// <summary>Which Mac's window is in front: none, a WSM app's or the whole desktop's.</summary>
+    private enum Mac
+    {
+        None,
+
+        /// <summary>A Mac app in a window of its own (WSM's): Ctrl is Command there, as a Windows user's shortcuts are.</summary>
+        Apps,
+
+        /// <summary>The Mac's whole desktop in QEMU's window: Ctrl is Control, ⊞ Command.</summary>
+        Desktop,
+    }
+
+    private static Mac FrontMac()
+    {
+        var window = GetForegroundWindow();
+        var name = new char[64];
+        var length = GetClassName(window, name, name.Length);
+        if (new string(name, 0, length) == "WsmRootlessWindowClass")
+        {
+            return Mac.Apps;
+        }
+
+        GetWindowThreadProcessId(window, out var process);
+        try
+        {
+            using var running = System.Diagnostics.Process.GetProcessById((int)process);
+            return running.ProcessName.StartsWith("qemu-system-", StringComparison.OrdinalIgnoreCase) ? Mac.Desktop : Mac.None;
+        }
+        catch (ArgumentException)
+        {
+            return Mac.None;
         }
     }
 
@@ -288,19 +348,33 @@ public static class KeySender
     private static void Press(ushort key, Held held, uint extended)
     {
         List<Input> inputs = [];
+        var layout = ForegroundLayout();
         foreach (var modifier in Modifiers(held))
         {
-            inputs.Add(Keyboard(modifier, 0, 0));
+            inputs.Add(Placed(modifier, 0, layout));
         }
 
-        inputs.Add(Keyboard(key, 0, extended));
-        inputs.Add(Keyboard(key, 0, extended | KeyUp));
+        inputs.Add(Placed(key, extended, layout));
+        inputs.Add(Placed(key, extended | KeyUp, layout));
         foreach (var modifier in Modifiers(held).Reverse())
         {
-            inputs.Add(Keyboard(modifier, 0, KeyUp));
+            inputs.Add(Placed(modifier, KeyUp, layout));
         }
 
         Send(inputs);
+    }
+
+    /// <summary>
+    /// A key by its virtual key with its scan code, as a physical keyboard sends it, extended where
+    /// the layout says (MAPVK_VK_TO_VSC_EX: 0xE0 before it). Virtual machines read the scan code:
+    /// without one, QEMU's window took the arrows, Home and End for the numeric pad's keys, and
+    /// macOS typed digits.
+    /// </summary>
+    private static Input Placed(ushort key, uint flags, IntPtr layout)
+    {
+        var scan = MapVirtualKeyEx(key, VirtualToScanExtended, layout);
+        var extended = (scan & 0xFF00) is 0xE000 or 0xE100 ? ExtendedKey : 0;
+        return Keyboard(key, (ushort)(scan & 0xFF), flags | extended);
     }
 
     private static IEnumerable<ushort> Modifiers(Held held)
@@ -403,6 +477,12 @@ public static class KeySender
 
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr window, IntPtr process);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr window, [Out] char[] name, int size);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Input
