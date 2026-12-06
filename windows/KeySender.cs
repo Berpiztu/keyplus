@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Text;
 using Android.Views;
 
 namespace Berpiztu.KeyPlus;
@@ -35,6 +36,12 @@ public static class KeySender
     private const ushort RightWindowsKey = 0x5C;
     private const ushort ShiftKey = 0x10;
     private const ushort CapsLockKey = 0x14;
+    private const ushort SpaceKey = 0x20;
+    private const ushort LeftControlKey = 0xA2;
+    private const ushort RightMenuKey = 0xA5;
+
+    /// <summary>Right Alt's scan code (0x38, extended), as a physical keyboard's Alt Gr sends it.</summary>
+    private const ushort RightAltScan = 0x38;
 
     /// <summary>MapVirtualKeyEx's MAPVK_VK_TO_VSC.</summary>
     private const uint VirtualToScan = 0;
@@ -48,7 +55,8 @@ public static class KeySender
 
     /// <summary>
     /// Text typed, each of its characters as the key that types it in the
-    /// foreground window's layout, Shift around it where the layout needs it;
+    /// foreground window's layout, Shift and Alt Gr around it where the layout
+    /// needs them, an accented letter as its accent's dead key and the letter;
     /// as a Unicode character where none does, or while a key of the computer's
     /// own that would change it is held.
     /// </summary>
@@ -58,21 +66,23 @@ public static class KeySender
         var layout = ForegroundLayout();
         var keyed = !ModifierDown() && !ComposesKeys(layout);
         var capsLock = (GetKeyState(CapsLockKey) & 1) != 0;
+        if (keyed)
+        {
+            LetDeadKeyGo(layout);
+        }
+
         foreach (var character in text)
         {
             if (keyed && KeyOf(character, layout, capsLock) is { } key)
             {
-                if (key.Shift)
-                {
-                    inputs.Add(Keyboard(ShiftKey, ScanOf(ShiftKey, layout), 0));
-                }
-
-                inputs.Add(Keyboard(key.Virtual, key.Scan, 0));
-                inputs.Add(Keyboard(key.Virtual, key.Scan, KeyUp));
-                if (key.Shift)
-                {
-                    inputs.Add(Keyboard(ShiftKey, ScanOf(ShiftKey, layout), KeyUp));
-                }
+                AddKey(inputs, key, layout);
+            }
+            else if (keyed && AccentedOf(character, layout, capsLock) is { } accented)
+            {
+                // An accented letter as a physical keyboard types it: its accent's dead key, then
+                // the letter (´ then a for á), which macOS's own layout joins as Windows' does.
+                AddKey(inputs, accented.Accent, layout);
+                AddKey(inputs, accented.Letter, layout);
             }
             else
             {
@@ -85,14 +95,61 @@ public static class KeySender
     }
 
     /// <summary>
-    /// The key, and whether with Shift, that types exactly the character in the
-    /// layout; none for a control character, one only Alt Gr types, or a dead
-    /// key, which would join the next letter (´ on a Spanish keyboard).
+    /// A dead key left waiting in this thread's keyboard state let go: with one waiting every key
+    /// checked here types its accented letter (a as à), none matches and the text went out as
+    /// Unicode characters, which WSM drops. Seen after Spanish's Alt Gr+[ in macOS's window: [ is
+    /// Alt Gr and the dead key ` there. The waiting state is this process's alone; Space takes it.
     /// </summary>
-    internal static (ushort Virtual, ushort Scan, bool Shift)? KeyOf(char character, IntPtr layout, bool capsLock)
+    private static void LetDeadKeyGo(IntPtr layout)
+    {
+        var space = ScanOf(SpaceKey, layout);
+        for (var tries = 0; tries < 2 && Typed(SpaceKey, space, false, false, false, layout) is not (1, ' '); tries++)
+        {
+            Log.Write("Keys: a dead key left waiting in the keyboard's own state, let go");
+            ToUnicodeEx(SpaceKey, space, new byte[256], new char[8], 8, 0, layout);
+        }
+    }
+
+    /// <summary>A key pressed and let go, with Shift and Alt Gr around it where it needs them.</summary>
+    private static void AddKey(List<Input> inputs, (ushort Virtual, ushort Scan, bool Shift, bool AltGr) key, IntPtr layout)
+    {
+        // Alt Gr as a physical keyboard's: Right Alt alone, which Windows itself pairs with the
+        // Left Ctrl an Alt Gr layout needs (scan code 0x21D, which virtual machines know to leave
+        // out: WSM gives macOS Option, its Alt Gr).
+        if (key.AltGr)
+        {
+            inputs.Add(Keyboard(RightMenuKey, RightAltScan, ExtendedKey));
+        }
+
+        if (key.Shift)
+        {
+            inputs.Add(Keyboard(ShiftKey, ScanOf(ShiftKey, layout), 0));
+        }
+
+        inputs.Add(Keyboard(key.Virtual, key.Scan, 0));
+        inputs.Add(Keyboard(key.Virtual, key.Scan, KeyUp));
+        if (key.Shift)
+        {
+            inputs.Add(Keyboard(ShiftKey, ScanOf(ShiftKey, layout), KeyUp));
+        }
+
+        if (key.AltGr)
+        {
+            inputs.Add(Keyboard(RightMenuKey, RightAltScan, ExtendedKey | KeyUp));
+        }
+    }
+
+    /// <summary>
+    /// The key, and whether with Shift and with Alt Gr, that types exactly the
+    /// character in the layout (Spanish's @ is Alt Gr and 2); none for a control
+    /// character, or a dead key, which would join the next letter (´ on a
+    /// Spanish keyboard).
+    /// </summary>
+    internal static (ushort Virtual, ushort Scan, bool Shift, bool AltGr)? KeyOf(char character, IntPtr layout, bool capsLock)
     {
         var found = char.IsControl(character) ? (short)-1 : VkKeyScanEx(character, layout);
-        if (found == -1 || (found & ~(ShiftBit | 0xFF)) != 0)
+        var altGr = (found & AltGrBits) == AltGrBits;
+        if (found == -1 || (found & ~(ShiftBit | AltGrBits | 0xFF)) != 0 || (found & AltGrBits) is not (0 or AltGrBits))
         {
             return null;
         }
@@ -100,16 +157,74 @@ public static class KeySender
         var key = (ushort)(found & 0xFF);
         var scan = ScanOf(key, layout);
         var shift = (found & ShiftBit) != 0;
-        return Types(shift) ? (key, scan, shift) : Types(!shift) ? (key, scan, !shift) : null;
+        return Typed(key, scan, shift, altGr, capsLock, layout) is (1, var one) && one == character ? (key, scan, shift, altGr)
+            : Typed(key, scan, !shift, altGr, capsLock, layout) is (1, var other) && other == character ? (key, scan, !shift, altGr)
+            : null;
+    }
 
-        bool Types(bool shifted)
+    /// <summary>The spacing accent each combining one is typed with on a dead key: ´ ` ^ ¨ ~.</summary>
+    private static readonly Dictionary<char, char> Accents = new()
+    {
+        ['́'] = '´', ['̀'] = '`', ['̂'] = '^', ['̈'] = '¨', ['̃'] = '~',
+    };
+
+    /// <summary>
+    /// The dead key of an accented letter's accent and the letter's key (á: ´ and a; Ü: Shift+´ and
+    /// Shift+u in Spanish); none for a character that is not a letter and one accent, or where the
+    /// layout has no dead key for that accent.
+    /// </summary>
+    private static ((ushort Virtual, ushort Scan, bool Shift, bool AltGr) Accent, (ushort Virtual, ushort Scan, bool Shift, bool AltGr) Letter)? AccentedOf(char character, IntPtr layout, bool capsLock)
+    {
+        var parts = character.ToString().Normalize(NormalizationForm.FormD);
+        if (parts.Length != 2 || !char.IsLetter(parts[0]) || !Accents.TryGetValue(parts[1], out var accent)
+            || DeadKeyOf(accent, layout, capsLock) is not { } dead || KeyOf(parts[0], layout, capsLock) is not { } letter)
         {
-            var state = new byte[256];
-            state[ShiftKey] = (byte)(shifted ? 0x80 : 0);
-            state[CapsLockKey] = (byte)(capsLock ? 1 : 0);
-            var typed = new char[8];
-            return ToUnicodeEx(key, scan, state, typed, typed.Length, KeepState, layout) == 1 && typed[0] == character;
+            return null;
         }
+
+        return (dead, letter);
+    }
+
+    /// <summary>
+    /// The dead key that puts the accent on the next letter, searched among the keys that have one
+    /// (digits for Alt Gr's, the sign keys) with and without Shift and Alt Gr: VkKeyScanEx does not
+    /// tell a dead key.
+    /// </summary>
+    private static (ushort Virtual, ushort Scan, bool Shift, bool AltGr)? DeadKeyOf(char accent, IntPtr layout, bool capsLock)
+    {
+        var keys = Enumerable.Range(0x30, 10).Concat(Enumerable.Range(0xBA, 7)).Concat(Enumerable.Range(0xDB, 5)).Append(0xE2);
+        foreach (var key in keys.Select(key => (ushort)key))
+        {
+            var scan = ScanOf(key, layout);
+            foreach (var (shift, altGr) in new[] { (false, false), (true, false), (false, true), (true, true) })
+            {
+                if (Typed(key, scan, shift, altGr, capsLock, layout) is ( < 0, var typed) && typed == accent)
+                {
+                    return (key, scan, shift, altGr);
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// What a key types with Shift and Alt Gr as said, the keyboard's own state left as it is:
+    /// ToUnicodeEx's count (1 a character, -1 a dead key) and its first character.
+    /// </summary>
+    private static (int Count, char First) Typed(ushort key, ushort scan, bool shift, bool altGr, bool capsLock, IntPtr layout)
+    {
+        var state = new byte[256];
+        state[ShiftKey] = (byte)(shift ? 0x80 : 0);
+        state[CapsLockKey] = (byte)(capsLock ? 1 : 0);
+        if (altGr)
+        {
+            state[ControlKey] = state[LeftControlKey] = state[MenuKey] = state[RightMenuKey] = 0x80;
+        }
+
+        var typed = new char[8];
+        var count = ToUnicodeEx(key, scan, state, typed, typed.Length, KeepState, layout);
+        return (count, typed[0]);
     }
 
     private static ushort ScanOf(ushort key, IntPtr layout) => (ushort)(MapVirtualKeyEx(key, VirtualToScan, layout) & 0xFF);
