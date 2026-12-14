@@ -1451,10 +1451,6 @@ public sealed class KeyPlusKeyboard : InputMethodService
         var preferences = KeyPlusPreferences.ForScreen(this, screen);
         Watch(preferences);
         placed = new PanelPlacement(preferences);
-        if (!CanFloat)
-        {
-            placed.Floating = false;
-        }
 
         // It opens on its letters the first time, as a keyboard does, on a phone and on a headset;
         // on a phone, on the standard keyboard, Gboard's.
@@ -1679,32 +1675,20 @@ public sealed class KeyPlusKeyboard : InputMethodService
         return container ?? panel.Root;
     }
 
-    /// <summary>⚙ on a phone, as Gboard's tiles: Mover, Redimensionar, the two modes, the one in use marked (where it may float), and the keyboard picker.</summary>
+    /// <summary>⚙ on a phone, and as the phone's keyboard on a headset, as Gboard's tiles: Mover, Redimensionar, the two modes, the one in use marked, and the keyboard picker.</summary>
     private IReadOnlyList<KeyPanel.Setting> PhoneSettings()
     {
         var windowed = placed?.Floating == true;
-        KeyPanel.Setting[] modes = CanFloat
-            ?
-            [
-                new(GetString(Resource.String.mode_normal)!, () => SetWindowed(false), "⬓", InUse: !windowed),
-                new(GetString(Resource.String.mode_window)!, () => SetWindowed(true), "❐", InUse: windowed),
-            ]
-            : [];
         return
         [
             new(GetString(Resource.String.move)!, () => ShowFrame(resizing: false), "✥"),
             new(GetString(Resource.String.resize)!, () => ShowFrame(resizing: true), "⇲"),
             new(GetString(Resource.String.design)!, () => panel?.Design(), "✎"),
-            .. modes,
+            new(GetString(Resource.String.mode_normal)!, () => SetWindowed(false), "⬓", InUse: !windowed),
+            new(GetString(Resource.String.mode_window)!, () => SetWindowed(true), "❐", InUse: windowed),
             new(GetString(Resource.String.switch_keyboard)!, ShowKeyboardPicker, "🌐"),
         ];
     }
-
-    /// <summary>
-    /// Whether the keyboard may float: not as the phone's keyboard on a headset, whose window the headset places in a box
-    /// of its own, so floating only moved it inside that box, smaller or cut; there it is docked, filling the box.
-    /// </summary>
-    private bool CanFloat => !KeyPlusPreferences.IsHeadset(this) || OnHeadset;
 
     /// <summary>
     /// The standard keyboard's grid (⊞), Gboard's buttons in Gboard's order
@@ -1715,14 +1699,12 @@ public sealed class KeyPlusKeyboard : InputMethodService
     {
         void NotMade(int name) => panel?.NotMadeYet(GetString(name));
 
-        // The owner's sign, a screen with keys; crossed while the keyboard floats, as Gboard's; a tap, the other state.
-        GridTile[] floating = !CanFloat ? []
-            : placed?.Floating == true
-                ? [new("floating", GetString(Resource.String.floating), Resource.Drawable.ic_grid_floating_off, () => SetWindowed(false))]
-                : [new("floating", GetString(Resource.String.floating), Resource.Drawable.ic_grid_floating, () => SetWindowed(true))];
         return
         [
-            .. floating,
+            // The owner's sign, a screen with keys; crossed while the keyboard floats, as Gboard's; a tap, the other state.
+            placed?.Floating == true
+                ? new("floating", GetString(Resource.String.floating), Resource.Drawable.ic_grid_floating_off, () => SetWindowed(false))
+                : new("floating", GetString(Resource.String.floating), Resource.Drawable.ic_grid_floating, () => SetWindowed(true)),
             new("share", GetString(Resource.String.share), Resource.Drawable.ic_grid_share, () => NotMade(Resource.String.share)),
             new("emojis", "Emojis", Resource.Drawable.ic_key_emoji, () => panel?.ShowEmojis(), More: true),
             new("undo", GetString(Resource.String.undo), Resource.Drawable.ic_grid_undo, () => SendKey(Keycode.Z, MetaKeyStates.CtrlOn | MetaKeyStates.CtrlLeftOn)),
@@ -1999,7 +1981,7 @@ public sealed class KeyPlusKeyboard : InputMethodService
     /// <summary>Modo ventana or Modo normal chosen.</summary>
     private void SetWindowed(bool windowed)
     {
-        if (panel is null || placed is null || (windowed && !CanFloat))
+        if (panel is null || placed is null)
         {
             return;
         }
@@ -2442,7 +2424,7 @@ public sealed class KeyPlusKeyboard : InputMethodService
     {
         var screens = watched is not null && preferences.Equals(watched);
         var reset = screens && (key is null || key == KeyboardDesign.ImportedPreference || Keyboards.IsSelection(key));
-        var popupChanged = screens && key == PanelPlacement.FloatingPreference && placed is not null && CanFloat
+        var popupChanged = screens && key == PanelPlacement.FloatingPreference && placed is not null
             && new PanelPlacement(preferences).Floating != placed.Floating;
         var keyboardChanged = ((key == KeyPlusPreferences.LanguageKey || Keyboards.IsList(key)) && ShowsAnother())
             || (KeyPlusPreferences.IsColors(key) && StandardColors.Chosen(this, StandardColors.App) != shownColors);

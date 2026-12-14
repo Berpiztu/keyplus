@@ -156,11 +156,11 @@ mode docks it at the bottom on a ground as wide as the screen, which the
 app gives way to as to any keyboard: the keys as wide as it, or narrower,
 for a finger to reach them, where Move left them, across and up; Window mode makes it a window of its own over the app, which
 keeps the whole screen and its touches outside the keyboard. Each screen
-and mode keeps its own place and size. On a headset (Galaxy XR) there is
-no Window mode, no Floating tile and no Pop-up keyboard in Preferences:
-the headset places the keyboard's window in a box of its own, and the
-keyboard stays docked, its standard keys (Standard XR, Standard PC) as
-tall as fill the box.
+and mode keeps its own place and size. On a headset, as the phone's
+keyboard, it has Window mode, the Floating tile and Pop-up keyboard in
+Preferences as a phone has them (being tried on XREAL Aura); docked, its
+standard keys (Standard XR, Standard PC) are as tall as fill the box the
+headset places the keyboard's window in.
 
 The popup on a headset puts its keys in an app's window of its own
 ([KeyWindowActivity.cs](KeyWindowActivity.cs)), a panel the user places

@@ -609,17 +609,11 @@ public sealed class MainActivity : Activity
         }
     }
 
-    /// <summary>
-    /// The pop-up keyboard and docking by dragging, off a headset alone: there the headset places the keyboard's window in
-    /// a box of its own, and the keyboard stays docked, filling it.
-    /// </summary>
+    /// <summary>The pop-up keyboard and docking by dragging, on a phone and on a headset alike.</summary>
     private IEnumerable<SettingsRow> FloatingRows(KeyPlusPreferences.Screen here)
     {
-        if (!KeyPlusPreferences.IsHeadset(this))
-        {
-            yield return new(GetString(Resource.String.popup), GetString(Resource.String.popup_summary), On: new PanelPlacement(KeyPlusPreferences.ForScreen(this, here)).Floating, Switched: SetPopup);
-            yield return Switch(Resource.String.dock_by_drag, Resource.String.dock_by_drag_summary, KeyPlusPreferences.DockByDragKey, byDefault: false);
-        }
+        yield return new(GetString(Resource.String.popup), GetString(Resource.String.popup_summary), On: new PanelPlacement(KeyPlusPreferences.ForScreen(this, here)).Floating, Switched: SetPopup);
+        yield return Switch(Resource.String.dock_by_drag, Resource.String.dock_by_drag_summary, KeyPlusPreferences.DockByDragKey, byDefault: false);
     }
 
     /// <summary>Apartarse también de los menús on while the menu watch is off: the row that turns it on.</summary>
